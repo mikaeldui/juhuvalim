@@ -4,10 +4,273 @@
 //! for database paths, selection filters, and response formats.
 
 use reqwest::{Url, blocking::Client as HttpClient};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{error, fmt, time::Duration};
 
 const API_URL: &str = "https://andmed.stat.ee/api/v1/";
+
+/// Language used for database names, metadata and results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    /// English.
+    English,
+    /// Estonian.
+    Estonian,
+}
+
+impl Language {
+    fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Estonian => "et",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DatabaseRecord {
+    dbid: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct EntryRecord {
+    id: String,
+    text: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// A database discovered from the API.
+#[derive(Clone)]
+pub struct Database {
+    /// The API's database identifier.
+    pub id: String,
+    /// The localized database name.
+    pub name: String,
+    client: Client,
+    path: String,
+}
+
+/// A folder discovered within a database or another folder.
+#[derive(Clone)]
+pub struct Folder {
+    /// The API's folder identifier.
+    pub id: String,
+    /// The localized folder name.
+    pub name: String,
+    client: Client,
+    path: String,
+}
+
+/// A table discovered within a database or folder.
+#[derive(Clone)]
+pub struct Table {
+    /// The API's table identifier.
+    pub id: String,
+    /// The localized table name.
+    pub name: String,
+    client: Client,
+    path: String,
+}
+
+/// An item returned when browsing a database or folder.
+#[derive(Clone)]
+pub enum Entry {
+    /// A folder containing more entries.
+    Folder(Folder),
+    /// A table whose metadata and data can be requested.
+    Table(Table),
+    /// An unrecognized entry type returned by the API.
+    Unknown {
+        /// The API's identifier.
+        id: String,
+        /// The localized name.
+        name: String,
+        /// The API's type code.
+        kind: String,
+    },
+}
+
+/// Metadata describing the variables of a table.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Metadata {
+    /// Localized table title.
+    pub title: String,
+    /// Variables to select in a query.
+    pub variables: Vec<Variable>,
+}
+
+/// A variable and the codes and localized labels of its possible values.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Variable {
+    /// Variable code used in a query.
+    pub code: String,
+    /// Localized variable name.
+    pub text: String,
+    /// Value codes in the same order as `value_texts`.
+    pub values: Vec<String>,
+    /// Localized value labels in the same order as `values`.
+    #[serde(rename = "valueTexts")]
+    pub value_texts: Vec<String>,
+    /// Whether this variable represents a time series.
+    #[serde(default)]
+    pub time: bool,
+}
+
+/// A selection for one table variable.
+#[derive(Debug, Clone, Serialize)]
+pub struct VariableSelection {
+    code: String,
+    selection: Selection,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Selection {
+    filter: &'static str,
+    values: Vec<String>,
+}
+
+impl VariableSelection {
+    /// Selects the specified value codes of a variable.
+    pub fn items(
+        code: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            selection: Selection {
+                filter: "item",
+                values: values.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+
+    /// Selects all values of a variable.
+    pub fn all(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            selection: Selection {
+                filter: "all",
+                values: vec!["*".into()],
+            },
+        }
+    }
+}
+
+/// Output format for a table query.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub enum Format {
+    /// JSON-stat 2 dataset.
+    #[serde(rename = "json-stat2")]
+    JsonStat2,
+    /// JSON-stat dataset.
+    #[serde(rename = "json-stat")]
+    JsonStat,
+    /// PX-Web JSON.
+    #[serde(rename = "json")]
+    Json,
+    /// CSV.
+    #[serde(rename = "csv")]
+    Csv,
+    /// CSV with separate columns for variable values.
+    #[serde(rename = "csv2")]
+    Csv2,
+    /// CSV with codes and labels.
+    #[serde(rename = "csv3")]
+    Csv3,
+    /// PC-Axis format.
+    #[serde(rename = "px")]
+    Px,
+    /// SDMX format.
+    #[serde(rename = "sdmx")]
+    Sdmx,
+    /// Excel workbook.
+    #[serde(rename = "xlsx")]
+    Xlsx,
+}
+
+/// A PX-Web table query.
+#[derive(Debug, Clone, Serialize)]
+pub struct Query {
+    query: Vec<VariableSelection>,
+    response: Response,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Response {
+    format: Format,
+}
+
+impl Query {
+    /// Creates a query from variable selections and the desired response format.
+    pub fn new(selections: impl IntoIterator<Item = VariableSelection>, format: Format) -> Self {
+        Self {
+            query: selections.into_iter().collect(),
+            response: Response { format },
+        }
+    }
+}
+
+fn child_path(parent: &str, id: &str) -> Result<String, Error> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') {
+        return Err(Error::InvalidPath);
+    }
+    Ok(format!("{parent}/{id}"))
+}
+
+impl Database {
+    /// Lists the database's folders and tables.
+    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+        self.client.entries(&self.path)
+    }
+}
+
+impl Folder {
+    /// Lists the folder's children.
+    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+        self.client.entries(&self.path)
+    }
+}
+
+impl Table {
+    /// Retrieves the table's title, variables and possible values.
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        Ok(self
+            .client
+            .http
+            .get(self.client.url(&self.path)?)
+            .send()?
+            .error_for_status()?
+            .json()?)
+    }
+
+    /// Runs a query and returns bytes, including for non-JSON formats.
+    pub fn query(&self, query: &Query) -> Result<Vec<u8>, Error> {
+        Ok(self
+            .client
+            .http
+            .post(self.client.url(&self.path)?)
+            .json(query)
+            .send()?
+            .error_for_status()?
+            .bytes()?
+            .to_vec())
+    }
+
+    /// Runs a query and decodes a JSON response.
+    pub fn query_json(&self, query: &Query) -> Result<Value, Error> {
+        Ok(self
+            .client
+            .http
+            .post(self.client.url(&self.path)?)
+            .json(query)
+            .send()?
+            .error_for_status()?
+            .json()?)
+    }
+}
 
 /// An error building or executing an API request.
 #[derive(Debug)]
@@ -77,6 +340,61 @@ impl Client {
             }
         }
         Ok(url)
+    }
+
+    /// Discovers the databases available in a language.
+    pub fn databases(&self, language: Language) -> Result<Vec<Database>, Error> {
+        let records: Vec<DatabaseRecord> = self
+            .http
+            .get(self.url(language.code())?)
+            .send()?
+            .error_for_status()?
+            .json()?;
+        records
+            .into_iter()
+            .map(|record| {
+                Ok(Database {
+                    path: child_path(language.code(), &record.dbid)?,
+                    id: record.dbid,
+                    name: record.text,
+                    client: self.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn entries(&self, path: &str) -> Result<Vec<Entry>, Error> {
+        let records: Vec<EntryRecord> = self
+            .http
+            .get(self.url(path)?)
+            .send()?
+            .error_for_status()?
+            .json()?;
+        records
+            .into_iter()
+            .map(|record| {
+                let path = child_path(path, &record.id)?;
+                Ok(match record.kind.as_str() {
+                    "l" => Entry::Folder(Folder {
+                        id: record.id,
+                        name: record.text,
+                        client: self.clone(),
+                        path,
+                    }),
+                    "t" => Entry::Table(Table {
+                        id: record.id,
+                        name: record.text,
+                        client: self.clone(),
+                        path,
+                    }),
+                    _ => Entry::Unknown {
+                        id: record.id,
+                        name: record.text,
+                        kind: record.kind,
+                    },
+                })
+            })
+            .collect()
     }
 
     /// Lists databases or folders, or retrieves table metadata.
@@ -180,6 +498,141 @@ mod tests {
             base_url: Url::parse(&format!("http://{address}/api/v1/")).unwrap(),
         };
         (client, handle)
+    }
+
+    fn mock_sequence(bodies: Vec<&'static str>) -> (Client, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert_ne!(count, 0);
+                    bytes.extend_from_slice(&buffer[..count]);
+                    let request = String::from_utf8_lossy(&bytes);
+                    if let Some(end) = request.find("\r\n\r\n") {
+                        let length = request[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                requests.push(String::from_utf8(bytes).unwrap());
+            }
+            requests
+        });
+        (
+            Client {
+                http: HttpClient::builder().no_proxy().build().unwrap(),
+                base_url: Url::parse(&format!("http://{address}/api/v1/")).unwrap(),
+            },
+            handle,
+        )
+    }
+
+    #[test]
+    fn discovers_and_queries_nested_tables() {
+        let (client, requests) = mock_sequence(vec![
+            r#"[{"dbid":"stat","text":"Statistics"}]"#,
+            r#"[{"id":"rahvastik ä","text":"Population","type":"l"},{"id":"x","text":"Other","type":"new"}]"#,
+            r#"[{"id":"RV021","text":"Population by year","type":"t"}]"#,
+            r#"{"title":"Population","variables":[{"code":"Aasta","text":"Year","values":["2023","2024"],"valueTexts":["2023","2024"],"time":true}]}"#,
+            r#"{"class":"dataset","value":[42]}"#,
+        ]);
+        let database = client.databases(Language::English).unwrap().remove(0);
+        assert_eq!(database.name, "Statistics");
+        let mut entries = database.entries().unwrap().into_iter();
+        let folder = match entries.next().unwrap() {
+            Entry::Folder(folder) => folder,
+            _ => panic!("expected folder"),
+        };
+        assert!(matches!(entries.next().unwrap(), Entry::Unknown { kind, .. } if kind == "new"));
+        let table = match folder.entries().unwrap().remove(0) {
+            Entry::Table(table) => table,
+            _ => panic!("expected table"),
+        };
+        assert_eq!(table.name, "Population by year");
+        let metadata = table.metadata().unwrap();
+        let variable = &metadata.variables[0];
+        assert_eq!(variable.value_texts[0], "2023");
+        assert!(variable.time);
+        let query = Query::new(
+            [VariableSelection::items(
+                &variable.code,
+                [&variable.values[0]],
+            )],
+            Format::JsonStat2,
+        );
+        assert_eq!(table.query_json(&query).unwrap()["value"][0], 42);
+        let requests = requests.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/v1/en HTTP/1.1"));
+        assert!(requests[1].starts_with("GET /api/v1/en/stat HTTP/1.1"));
+        assert!(requests[2].starts_with("GET /api/v1/en/stat/rahvastik%20%C3%A4 HTTP/1.1"));
+        assert!(requests[3].starts_with("GET /api/v1/en/stat/rahvastik%20%C3%A4/RV021 HTTP/1.1"));
+        assert!(requests[4].starts_with("POST /api/v1/en/stat/rahvastik%20%C3%A4/RV021 HTTP/1.1"));
+        let body: Value =
+            serde_json::from_str(requests[4].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"query":[{"code":"Aasta","selection":{"filter":"item","values":["2023"]}}],"response":{"format":"json-stat2"}})
+        );
+    }
+
+    #[test]
+    fn typed_query_supports_all_values_and_binary_formats() {
+        let (client, request) =
+            mock("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\na,b\r\n");
+        let table = Table {
+            id: "RV021".into(),
+            name: "Table".into(),
+            path: "et/stat/RV021".into(),
+            client,
+        };
+        let query = Query::new([VariableSelection::all("Aasta")], Format::Csv);
+        assert_eq!(table.query(&query).unwrap(), b"a,b\r\n");
+        let request = request.join().unwrap();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"query":[{"code":"Aasta","selection":{"filter":"all","values":["*"]}}],"response":{"format":"csv"}})
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ids_from_discovery() {
+        let (client, request) = mock(
+            "HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\n[{\"dbid\":\"../x\",\"text\":\"bad\"}]",
+        );
+        assert!(matches!(
+            client.databases(Language::Estonian),
+            Err(Error::InvalidPath)
+        ));
+        assert!(
+            request
+                .join()
+                .unwrap()
+                .starts_with("GET /api/v1/et HTTP/1.1")
+        );
     }
 
     #[test]
