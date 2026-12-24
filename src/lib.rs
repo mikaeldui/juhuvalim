@@ -42,6 +42,15 @@ struct EntryRecord {
     kind: String,
 }
 
+#[derive(Deserialize)]
+struct SearchRecord {
+    id: String,
+    path: String,
+    title: String,
+    score: Option<f64>,
+    published: Option<String>,
+}
+
 /// A database discovered from the API.
 #[derive(Clone)]
 pub struct Database {
@@ -73,6 +82,17 @@ pub struct Table {
     pub name: String,
     client: Client,
     path: String,
+}
+
+/// A table found by searching a database.
+#[derive(Clone)]
+pub struct SearchResult {
+    /// The matching table, ready for metadata and data requests.
+    pub table: Table,
+    /// The relevance score, when provided by the API.
+    pub score: Option<f64>,
+    /// The latest update timestamp, when provided by the API.
+    pub published: Option<String>,
 }
 
 /// An item returned when browsing a database or folder.
@@ -224,6 +244,41 @@ impl Database {
     /// Lists the database's folders and tables.
     pub fn entries(&self) -> Result<Vec<Entry>, Error> {
         self.client.entries(&self.path)
+    }
+
+    /// Searches this database and returns tables that can be queried directly.
+    pub fn search(&self, terms: &str) -> Result<Vec<SearchResult>, Error> {
+        let records: Vec<SearchRecord> = self
+            .client
+            .http
+            .get(self.client.url(&self.path)?)
+            .query(&[("query", terms)])
+            .send()?
+            .error_for_status()?
+            .json()?;
+        records
+            .into_iter()
+            .map(|record| {
+                let mut path = self.path.clone();
+                let directory = record.path.trim_matches('/');
+                if !directory.is_empty() {
+                    for part in directory.split('/') {
+                        path = child_path(&path, part)?;
+                    }
+                }
+                path = child_path(&path, &record.id)?;
+                Ok(SearchResult {
+                    table: Table {
+                        id: record.id,
+                        name: record.title,
+                        client: self.client.clone(),
+                        path,
+                    },
+                    score: record.score,
+                    published: record.published,
+                })
+            })
+            .collect()
     }
 }
 
@@ -616,6 +671,39 @@ mod tests {
             body,
             serde_json::json!({"query":[{"code":"Aasta","selection":{"filter":"all","values":["*"]}}],"response":{"format":"csv"}})
         );
+    }
+
+    #[test]
+    fn search_results_are_usable_tables() {
+        let (client, requests) = mock_sequence(vec![
+            r#"[{"dbid":"stat","text":"Statistics"}]"#,
+            r#"[{"id":"RV021","path":"/rahvastik ä/sub","title":"Population","score":0.9,"published":"2024-01-01"}]"#,
+            r#"{"title":"Population","variables":[]}"#,
+        ]);
+        let database = client.databases(Language::Estonian).unwrap().remove(0);
+        let result = database.search("population & age").unwrap().remove(0);
+        assert_eq!(result.table.name, "Population");
+        assert_eq!(result.score, Some(0.9));
+        assert_eq!(result.table.metadata().unwrap().title, "Population");
+        let requests = requests.join().unwrap();
+        assert!(requests[1].starts_with("GET /api/v1/et/stat?query=population+%26+age HTTP/1.1"));
+        assert!(
+            requests[2].starts_with("GET /api/v1/et/stat/rahvastik%20%C3%A4/sub/RV021 HTTP/1.1")
+        );
+    }
+
+    #[test]
+    fn search_rejects_relative_paths() {
+        let (client, request) = mock_sequence(vec![
+            r#"[{"dbid":"stat","text":"Statistics"}]"#,
+            r#"[{"id":"RV021","path":"/../elsewhere","title":"Population"}]"#,
+        ]);
+        let database = client.databases(Language::English).unwrap().remove(0);
+        assert!(matches!(
+            database.search("population"),
+            Err(Error::InvalidPath)
+        ));
+        request.join().unwrap();
     }
 
     #[test]
