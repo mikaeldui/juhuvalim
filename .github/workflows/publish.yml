@@ -28,7 +28,8 @@ jobs:
       - name: Set release version
         run: |
           version="0.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-          sed -i "s/^version = \"0.1.0\"$/version = \"${version}\"/" Cargo.toml
+          sed -i "0,/^version = \".*\"$/s//version = \"${version}\"/" Cargo.toml
+          grep -qx "version = \"${version}\"" Cargo.toml
           cargo check
       - name: Publish to crates.io
         run: cargo publish --locked

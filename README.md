@@ -10,6 +10,7 @@ use serde_json::json;
 
 let client = Client::new()?;
 let databases = client.get("en")?;
+let limits = client.config("en")?;
 let metadata = client.get("en/stat/RV021")?;
 let results = client.search("en/stat", "population")?;
 let data = client.query_json("en/stat/RV021", &json!({

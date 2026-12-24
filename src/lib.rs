@@ -92,6 +92,13 @@ impl Client {
             .json()?)
     }
 
+    /// Retrieves API limits and configuration for a language, such as `en`.
+    pub fn config(&self, language: &str) -> Result<Value, Error> {
+        let mut url = self.url(language)?;
+        url.set_query(Some("config"));
+        Ok(self.http.get(url).send()?.error_for_status()?.json()?)
+    }
+
     /// Searches a database, for example `search("en/stat", "price index")`.
     pub fn search(&self, database_path: &str, terms: &str) -> Result<Value, Error> {
         Ok(self
@@ -207,6 +214,19 @@ mod tests {
             request
                 .to_ascii_lowercase()
                 .contains("content-type: application/json")
+        );
+    }
+
+    #[test]
+    fn requests_api_configuration() {
+        let (client, request) =
+            mock("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert_eq!(client.config("en").unwrap(), serde_json::json!({}));
+        assert!(
+            request
+                .join()
+                .unwrap()
+                .starts_with("GET /api/v1/en?config HTTP/1.1\r\n")
         );
     }
 
