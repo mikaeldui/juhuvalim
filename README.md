@@ -71,6 +71,33 @@ Ok(())
   methods remain available for arbitrary paths and API options the typed
   interface doesn't cover. Paths are relative to `/api/v1/`.
 
+## Terminal explorer
+
+<img width="2112" height="1620" alt="image" src="https://github.com/user-attachments/assets/6e27900e-9772-4183-aa6c-87ce8d0ef009" />
+
+Run the interactive example in a terminal with Unicode and mouse support:
+
+```sh
+cargo run --example explorer
+```
+
+Browse databases and folders with the arrow keys and Enter, or click an item.
+Use `/` to search the current database, `l` to switch English/Estonian, `c`
+to view API configuration, and `Esc` to go back. `R` reloads the database
+list, and `q` quits. Requests run in the background; errors appear in the
+status line.
+
+On a table, use Tab or the left/right arrows to switch between variables and
+values. Space or a mouse click toggles a value; `a` selects all or clears the
+current variable. The first value is selected by default. Choose a response
+format with `f` and press `r` to run the query. Results can be scrolled with
+the keyboard or mouse. JSON-stat 2 results show labeled observations and their
+dimensions: use Up/Down or click to select an observation, and Page Up/Down
+or the mouse wheel over the detail pane to scroll its details. Other formats
+are shown as text or as a binary export prompt. Press `e` to export the original response bytes to a
+path; existing files are never overwritten. Large selections may exceed the
+API's limits (check configuration with `c`).
+
 ## Development
 
 ```sh
