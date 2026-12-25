@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/juhuvalim.svg)](https://crates.io/crates/juhuvalim)
 [![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](LICENSE)
 
-A synchronous Rust client for the
+An async Rust client for the
 [Statistics Estonia statistical database API](https://www.stat.ee/sites/default/files/2021-02/API-manual.pdf)
 (PX-Web). Browse databases, folders and tables by name, read table metadata,
 and fetch data in several formats, without building API paths by hand.
@@ -19,18 +19,19 @@ cargo add juhuvalim
 ```rust,no_run
 use juhuvalim::{Client, Format, Language, Query, VariableSelection};
 
+async fn example() -> Result<(), juhuvalim::Error> {
 let client = Client::new()?;
 
 // Pick a database and search it.
-let databases = client.databases(Language::English)?;
+let databases = client.databases(Language::English).await?;
 let Some(database) = databases.first() else { return Ok(()); };
-let results = database.search("population")?;
+let results = database.search("population").await?;
 let Some(result) = results.first() else { return Ok(()); };
 let table = &result.table;
 println!("Table: {}", table.name);
 
 // Inspect the variables, then select the first value of each.
-let metadata = table.metadata()?;
+let metadata = table.metadata().await?;
 for variable in &metadata.variables {
     println!("{}: {:?}", variable.text, variable.value_texts);
 }
@@ -40,8 +41,9 @@ let Some(selections) = metadata.variables.iter()
     .collect::<Option<Vec<_>>>() else { return Ok(()); };
 
 // Query the data as JSON-stat 2.
-let data = table.query_json(&Query::new(selections, Format::JsonStat2))?;
-# Ok::<(), juhuvalim::Error>(())
+let data = table.query_json(&Query::new(selections, Format::JsonStat2)).await?;
+Ok(())
+}
 ```
 
 ## Concepts
@@ -61,7 +63,8 @@ let data = table.query_json(&Query::new(selections, Format::JsonStat2))?;
 
 ## Notes
 
-- The client is blocking. In async applications, run it on a blocking thread.
+- All network methods are async and should be awaited inside an async runtime.
+  `Client::new` and query builders are synchronous.
 - HTTP errors, including rate limits, are returned to the caller as `Error`;
   there is no built-in retry.
 - The path-based `Client::get`, `search`, `query`, `query_json` and `config`
