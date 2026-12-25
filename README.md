@@ -1,59 +1,88 @@
 # juhuvalim
 
-A synchronous Rust client for the [Statistics Estonia statistical database API](https://www.stat.ee/sites/default/files/2021-02/API-manual.pdf).
+[![Crates.io](https://img.shields.io/crates/v/juhuvalim.svg)](https://crates.io/crates/juhuvalim)
+[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](LICENSE)
 
-Add `juhuvalim` to your dependencies. Discover databases, folders and tables by
-their names instead of constructing API paths:
+A synchronous Rust client for the
+[Statistics Estonia statistical database API](https://www.stat.ee/sites/default/files/2021-02/API-manual.pdf)
+(PX-Web). Browse databases, folders and tables by name, read table metadata,
+and fetch data in several formats, without building API paths by hand.
+
+## Installation
+
+```sh
+cargo add juhuvalim
+```
+
+## Quick start
 
 ```rust,no_run
 use juhuvalim::{Client, Format, Language, Query, VariableSelection};
 
 let client = Client::new()?;
+
+// Pick a database and search it.
 let databases = client.databases(Language::English)?;
-for database in &databases {
-    println!("{}: {}", database.id, database.name);
-}
 let Some(database) = databases.first() else { return Ok(()); };
 let results = database.search("population")?;
-for result in &results {
-    println!("{}: {}", result.table.id, result.table.name);
-}
 let Some(result) = results.first() else { return Ok(()); };
 let table = &result.table;
 println!("Table: {}", table.name);
+
+// Inspect the variables, then select the first value of each.
 let metadata = table.metadata()?;
 for variable in &metadata.variables {
     println!("{}: {:?}", variable.text, variable.value_texts);
 }
-// Select the first available value for each variable.
 let Some(selections) = metadata.variables.iter()
     .map(|variable| variable.values.first().map(|value|
         VariableSelection::items(&variable.code, [value])))
     .collect::<Option<Vec<_>>>() else { return Ok(()); };
+
+// Query the data as JSON-stat 2.
 let data = table.query_json(&Query::new(selections, Format::JsonStat2))?;
 # Ok::<(), juhuvalim::Error>(())
 ```
 
-Alternatively, browse `database.entries()` and then `folder.entries()`: these
-return `Entry::Folder`, `Entry::Table`, or `Entry::Unknown`. Use
-`Language::Estonian` for Estonian. Choose entries using their names, and use
-the metadata's `values` and `value_texts` (in corresponding order) to select
-what you need. `VariableSelection::all` selects all values of a variable.
-`Table::query` returns bytes for formats such as CSV or XLSX; `query_json`
-decodes JSON formats. HTTP errors, including rate limits, are returned to the
-caller. The blocking client should be used on a blocking thread in async
-applications.
+## Concepts
 
-The original path-based `Client::get`, `search`, `query`, `query_json`, and
-`config` methods remain available for arbitrary paths and API options not
-covered by the typed interface. Their paths are relative to `/api/v1/`.
+- **Navigation:** `client.databases(language)` lists databases. Call
+  `database.entries()` or `folder.entries()` to walk the tree; each returns
+  `Entry::Folder`, `Entry::Table` or `Entry::Unknown`. `database.search(terms)`
+  finds tables directly.
+- **Languages:** `Language::English` or `Language::Estonian`.
+- **Metadata:** `table.metadata()` returns variables whose `values` and
+  `value_texts` are in corresponding order, so you can pick values by label.
+- **Selections:** `VariableSelection::items` picks specific values;
+  `VariableSelection::all` picks every value of a variable.
+- **Formats:** `Format` supports `JsonStat2`, `JsonStat`, `Json`, `Csv`, `Csv2`,
+  `Csv3`, `Px`, `Sdmx` and `Xlsx`. `Table::query` returns raw bytes (for CSV,
+  XLSX and so on); `Table::query_json` decodes the JSON formats.
 
-Run local tests with `cargo test`. To exercise the live API, run
-`cargo test --test live_api -- --ignored`; it requires network access.
+## Notes
 
-The publishing workflow tests each push and pull request. On pushes to the
-default branch or a manual dispatch from that branch, it publishes a unique
-`0.<workflow run number>.<run attempt>` version to crates.io. Configure the
-repository secret `CARGO_REGISTRY_TOKEN` with a crates.io token that can publish
-this crate. Versions are assigned during the workflow, not committed to the
-repository.
+- The client is blocking. In async applications, run it on a blocking thread.
+- HTTP errors, including rate limits, are returned to the caller as `Error`;
+  there is no built-in retry.
+- The path-based `Client::get`, `search`, `query`, `query_json` and `config`
+  methods remain available for arbitrary paths and API options the typed
+  interface doesn't cover. Paths are relative to `/api/v1/`.
+
+## Development
+
+```sh
+cargo test                                   # local tests
+cargo test --test live_api -- --ignored      # live API tests (needs network)
+```
+
+## Publishing
+
+CI tests every push and pull request. Pushes to the default branch, or a manual
+dispatch from that branch, publish a unique `0.<run number>.<run attempt>`
+version to crates.io; versions are assigned by the workflow and not committed.
+Set the repository secret `CARGO_REGISTRY_TOKEN` to a crates.io token that can
+publish this crate.
+
+## License
+
+[The Unlicense](LICENSE): public domain.
