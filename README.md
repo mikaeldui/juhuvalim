@@ -73,6 +73,8 @@ Ok(())
 
 ## Terminal explorer
 
+<img width="2112" height="1620" alt="image" src="https://github.com/user-attachments/assets/6e27900e-9772-4183-aa6c-87ce8d0ef009" />
+
 Run the interactive example in a terminal with Unicode and mouse support:
 
 ```sh
