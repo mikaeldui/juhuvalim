@@ -1,5 +1,8 @@
 //! Interactive Statistics Estonia explorer. Run with `cargo run --example explorer`.
 
+#[path = "explorer/jsonstat.rs"]
+mod jsonstat;
+
 use std::{
     fs::OpenOptions,
     io::{self, Write},
@@ -23,7 +26,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
@@ -237,6 +240,9 @@ struct Output {
     bytes: Option<Vec<u8>>,
     filename: String,
     scroll: u16,
+    dataset: Option<jsonstat::Dataset>,
+    selected: usize,
+    detail_scroll: u16,
 }
 
 enum Page {
@@ -436,6 +442,9 @@ impl App {
                 bytes: None,
                 filename: String::new(),
                 scroll: 0,
+                dataset: None,
+                selected: 0,
+                detail_scroll: 0,
             }))
         });
     }
@@ -455,13 +464,20 @@ impl App {
         let format = FORMATS[page.format];
         self.start(async move {
             let bytes = table.query(&query).await.map_err(|e| e.to_string())?;
-            let text = preview(&bytes);
+            let (dataset, text) = if matches!(format.format, Format::JsonStat2) {
+                jsonstat_preview(&bytes)
+            } else {
+                (None, preview(&bytes))
+            };
             Ok(Response::Output(Output {
                 title: format!("{} · {}", table.name, format.name),
                 text,
                 bytes: Some(bytes),
                 filename: format!("{}.{}", table.id, format.extension),
                 scroll: 0,
+                dataset,
+                selected: 0,
+                detail_scroll: 0,
             }))
         });
     }
@@ -594,6 +610,22 @@ impl App {
                 }
             }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    && let Some(Page::Output(output)) = self.pages.last_mut()
+                    && let Some(dataset) = &output.dataset
+                    && dataset.len() > 0
+                {
+                    let delta = if key.code == KeyCode::PageUp { -10 } else { 10 };
+                    output.detail_scroll =
+                        output
+                            .detail_scroll
+                            .saturating_add_signed(delta)
+                            .min(max_scroll(
+                                &dataset.detail(output.selected),
+                                self.right.width,
+                            ));
+                    return false;
+                }
                 let delta = match key.code {
                     KeyCode::Up => -1,
                     KeyCode::Down => 1,
@@ -626,10 +658,22 @@ impl App {
                 }
             }
             Some(Page::Output(output)) => {
-                output.scroll = output
-                    .scroll
-                    .saturating_add_signed(delta.clamp(i16::MIN as isize, i16::MAX as isize) as i16)
-                    .min(max_scroll(&output.text, self.left.width));
+                if let Some(dataset) = &output.dataset {
+                    if dataset.len() > 0 {
+                        output.selected = output
+                            .selected
+                            .saturating_add_signed(delta)
+                            .min(dataset.len() - 1);
+                        output.detail_scroll = 0;
+                    }
+                } else {
+                    output.scroll = output
+                        .scroll
+                        .saturating_add_signed(
+                            delta.clamp(i16::MIN as isize, i16::MAX as isize) as i16
+                        )
+                        .min(max_scroll(&output.text, self.left.width));
+                }
             }
             None => {}
         }
@@ -641,6 +685,26 @@ impl App {
         }
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if let Some(Page::Output(output)) = self.pages.last_mut()
+                    && let Some(dataset) = &output.dataset
+                    && dataset.len() > 0
+                    && contains_inner(self.right, mouse.column, mouse.row)
+                {
+                    let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                        -3
+                    } else {
+                        3
+                    };
+                    output.detail_scroll =
+                        output
+                            .detail_scroll
+                            .saturating_add_signed(delta)
+                            .min(max_scroll(
+                                &dataset.detail(output.selected),
+                                self.right.width,
+                            ));
+                    return;
+                }
                 if let Some(Page::Table(page)) = self.pages.last_mut() {
                     if contains_inner(self.left, mouse.column, mouse.row) {
                         page.focus_values = false;
@@ -660,6 +724,17 @@ impl App {
                 let left = contains_inner(self.left, mouse.column, mouse.row);
                 let right = contains_inner(self.right, mouse.column, mouse.row);
                 match self.pages.last_mut() {
+                    Some(Page::Output(output)) if left => {
+                        if let Some(dataset) = &output.dataset {
+                            let height = self.left.height.saturating_sub(2) as usize;
+                            let start = output.selected.saturating_sub(height.saturating_sub(1));
+                            let index = start + (mouse.row - self.left.y - 1) as usize;
+                            if index < dataset.len() {
+                                output.selected = index;
+                                output.detail_scroll = 0;
+                            }
+                        }
+                    }
                     Some(Page::Browser(page)) if left => {
                         let index = page.list.offset() + (mouse.row - self.left.y - 1) as usize;
                         if index < page.items.len() {
@@ -724,6 +799,49 @@ fn preview(bytes: &[u8]) -> String {
             bytes.len()
         ),
     }
+}
+
+fn jsonstat_preview(bytes: &[u8]) -> (Option<jsonstat::Dataset>, String) {
+    match jsonstat::Dataset::parse(bytes) {
+        Ok(dataset) => (Some(dataset), String::new()),
+        Err(error) => (
+            None,
+            format!(
+                "Could not display JSON-stat 2: {error}\n\nOriginal response:\n{}",
+                preview(bytes)
+            ),
+        ),
+    }
+}
+
+fn styled_detail(detail: &str) -> Text<'_> {
+    Text::from(
+        detail
+            .lines()
+            .map(|line| {
+                if let Some(value) = line.strip_prefix("VALUE   ") {
+                    Line::from(vec![
+                        Span::styled(
+                            "VALUE   ",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            value,
+                            Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                } else if let Some((label, value)) = line.split_once("  ·  ") {
+                    Line::from(vec![
+                        Span::styled(label, Style::default().fg(ACCENT)),
+                        Span::raw("  ·  "),
+                        Span::raw(value),
+                    ])
+                } else {
+                    Line::raw(line)
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn max_scroll(text: &str, width: u16) -> u16 {
@@ -867,17 +985,85 @@ fn draw(frame: &mut Frame, app: &mut App) {
             );
         }
         Some(Page::Output(output)) => {
-            app.left = rows[1];
-            if previous_width != app.left.width {
-                output.scroll = output.scroll.min(max_scroll(&output.text, app.left.width));
+            if let Some(dataset) = &output.dataset {
+                let panels = Layout::default()
+                    .direction(if rows[1].width < 85 {
+                        Direction::Vertical
+                    } else {
+                        Direction::Horizontal
+                    })
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(rows[1]);
+                app.left = panels[0];
+                app.right = panels[1];
+                let height = app.left.height.saturating_sub(2) as usize;
+                let start = output.selected.saturating_sub(height.saturating_sub(1));
+                let end = start.saturating_add(height).min(dataset.len());
+                let items: Vec<ListItem> = (start..end)
+                    .map(|index| {
+                        ListItem::new(format!("{}  {}", index + 1, dataset.summary(index)))
+                    })
+                    .collect();
+                let mut state = ListState::default();
+                if dataset.len() > 0 && height > 0 {
+                    state.select(Some(output.selected - start));
+                }
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .block(block(
+                            format!(" {} · {} observations ", dataset.title, dataset.len()),
+                            true,
+                        ))
+                        .highlight_style(
+                            Style::default()
+                                .bg(Color::Rgb(38, 68, 87))
+                                .fg(HIGHLIGHT)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .highlight_symbol("❯ "),
+                    app.left,
+                    &mut state,
+                );
+                let detail = if dataset.len() == 0 {
+                    "No observations returned.".to_owned()
+                } else {
+                    dataset.detail(output.selected)
+                };
+                output.detail_scroll = output
+                    .detail_scroll
+                    .min(max_scroll(&detail, app.right.width));
+                frame.render_widget(
+                    Paragraph::new(styled_detail(&detail))
+                        .style(Style::default().fg(Color::White))
+                        .block(block(
+                            format!(
+                                " Observation {} / {} ",
+                                if dataset.len() == 0 {
+                                    0
+                                } else {
+                                    output.selected + 1
+                                },
+                                dataset.len()
+                            ),
+                            true,
+                        ))
+                        .wrap(Wrap { trim: false })
+                        .scroll((output.detail_scroll, 0)),
+                    app.right,
+                );
+            } else {
+                app.left = rows[1];
+                if previous_width != app.left.width {
+                    output.scroll = output.scroll.min(max_scroll(&output.text, app.left.width));
+                }
+                frame.render_widget(
+                    Paragraph::new(output.text.as_str())
+                        .block(block(format!(" {} ", output.title), true))
+                        .wrap(Wrap { trim: false })
+                        .scroll((output.scroll, 0)),
+                    rows[1],
+                );
             }
-            frame.render_widget(
-                Paragraph::new(output.text.as_str())
-                    .block(block(format!(" {} ", output.title), true))
-                    .wrap(Wrap { trim: false })
-                    .scroll((output.scroll, 0)),
-                rows[1],
-            );
         }
         None => frame.render_widget(
             Paragraph::new("Connecting…").block(block(" Welcome ", true)),
@@ -898,6 +1084,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 rows[2],
             );
             ""
+        }
+        Some(Page::Output(output)) if output.dataset.is_some() => {
+            "↑↓/click Observation  PgUp/PgDn Detail  Mouse wheel Scroll  e Export  Esc Back"
         }
         Some(Page::Output(output)) if output.bytes.is_some() => {
             "↑↓/PgUp/PgDn Scroll  e Export  Esc Back"
@@ -1011,6 +1200,103 @@ mod tests {
         .unwrap()
     }
 
+    fn dataset() -> serde_json::Value {
+        json!({
+            "class": "dataset", "label": "Population", "source": "Statistics Estonia",
+            "updated": "2025-01-01",
+            "id": ["area", "year"], "size": [2, 2],
+            "dimension": {
+                "area": {"label": "Area", "category": {
+                    "index": {"b": 1, "a": 0}, "label": {"a": "Tallinn", "b": "Tartu"},
+                    "unit": {"a": {"label": "persons"}}
+                }},
+                "year": {"label": "Year", "category": {
+                    "index": ["2023", "2024"], "label": {"2023": "2023", "2024": "2024"}
+                }}
+            },
+            "value": [10, null, 30, 40], "status": {"1": "confidential"}
+        })
+    }
+
+    #[test]
+    fn jsonstat_observations_follow_dimension_order_and_show_metadata() {
+        let data = jsonstat::Dataset::parse(&serde_json::to_vec(&dataset()).unwrap()).unwrap();
+        assert_eq!(data.len(), 4);
+        assert_eq!(data.summary(0), "10  │  Tallinn · 2023");
+        assert_eq!(data.summary(2), "30  │  Tartu · 2023");
+        assert!(data.detail(1).contains("VALUE   Missing  persons"));
+        assert!(data.detail(1).contains("STATUS  confidential"));
+        assert!(data.detail(1).contains("Area  ·  Tallinn"));
+        assert!(data.detail(1).contains("Year  ·  2024"));
+        assert!(data.detail(1).contains("Source  ·  Statistics Estonia"));
+    }
+
+    #[test]
+    fn jsonstat_handles_sparse_values_and_rejects_bad_indices() {
+        let mut json = dataset();
+        json["value"] = json!({"2": 5});
+        json["status"] = json!(["a", null, "b", null]);
+        let data = jsonstat::Dataset::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(data.summary(0).starts_with("Missing"));
+        assert!(data.detail(2).contains("VALUE   5"));
+        assert!(data.detail(2).contains("STATUS  b"));
+        json["dimension"]["area"]["category"]["index"] = json!({"a": 0, "b": 0});
+        assert!(jsonstat::Dataset::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+    }
+
+    #[test]
+    fn invalid_jsonstat_shows_an_error_and_the_original_response() {
+        let (dataset, text) = jsonstat_preview(br#"{"class":"dataset","value":[42]}"#);
+        assert!(dataset.is_none());
+        assert!(text.contains("Could not display JSON-stat 2"));
+        assert!(text.contains("\"value\""));
+        assert!(text.contains("42"));
+    }
+
+    #[test]
+    fn dataset_navigation_and_resize_show_human_readable_details() {
+        let bytes = serde_json::to_vec(&dataset()).unwrap();
+        let mut app = App::new(Client::new().unwrap());
+        app.pages.push(Page::Output(Output {
+            title: "Test".into(),
+            text: String::new(),
+            bytes: Some(bytes.clone()),
+            filename: "data.json".into(),
+            scroll: 0,
+            dataset: Some(jsonstat::Dataset::parse(&bytes).unwrap()),
+            selected: 0,
+            detail_scroll: 0,
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+        app.move_selection(2);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Tartu"));
+        assert!(rendered.contains("VALUE   30"));
+        let Page::Output(output) = app.pages.last().unwrap() else {
+            panic!("output expected")
+        };
+        assert_eq!(output.bytes.as_ref(), Some(&bytes));
+        terminal.resize(Rect::new(0, 0, 40, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.left.x + 1,
+            row: app.left.y + 1,
+            modifiers: event::KeyModifiers::NONE,
+        });
+        let Page::Output(output) = app.pages.last().unwrap() else {
+            panic!("output expected")
+        };
+        assert_eq!(output.selected, 0);
+    }
+
     #[test]
     fn query_validates_selections_and_preserves_codes_and_format() {
         let metadata = metadata();
@@ -1041,6 +1327,9 @@ mod tests {
             bytes: Some(vec![0, 255, 42]),
             filename: String::new(),
             scroll: 0,
+            dataset: None,
+            selected: 0,
+            detail_scroll: 0,
         }));
         let path = std::env::temp_dir().join(format!(
             "juhuvalim-export-{}-{}",
@@ -1126,6 +1415,9 @@ mod tests {
             bytes: None,
             filename: String::new(),
             scroll: 0,
+            dataset: None,
+            selected: 0,
+            detail_scroll: 0,
         }));
         app.move_selection(100);
         let Page::Output(output) = app.pages.last().unwrap() else {

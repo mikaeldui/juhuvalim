@@ -89,7 +89,10 @@ On a table, use Tab or the left/right arrows to switch between variables and
 values. Space or a mouse click toggles a value; `a` selects all or clears the
 current variable. The first value is selected by default. Choose a response
 format with `f` and press `r` to run the query. Results can be scrolled with
-the keyboard or mouse. Press `e` to export the original response bytes to a
+the keyboard or mouse. JSON-stat 2 results show labeled observations and their
+dimensions: use Up/Down or click to select an observation, and Page Up/Down
+or the mouse wheel over the detail pane to scroll its details. Other formats
+are shown as text or as a binary export prompt. Press `e` to export the original response bytes to a
 path; existing files are never overwritten. Large selections may exceed the
 API's limits (check configuration with `c`).
 
